@@ -200,7 +200,7 @@ def create_app(handlers: dict[str, Callable], models: dict | None = None) -> Fas
             name = Path(up.filename or "ref").name
             dest = WORK_ROOT / "upload" / f"{uuid.uuid4().hex}_{name}"
             saved[name] = await _save(up, dest)
-        return _submit("tts", saved, meta)
+        return _submit("tts", saved, payload)
 
     @app.get("/v1/jobs/{jid}")
     def job_status(jid: str, authorization: str | None = Header(default=None)) -> dict:
