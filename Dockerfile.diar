@@ -1,0 +1,25 @@
+# dub-diar：说话人识别（DiariZen / pyannote community-1）
+FROM python:3.11-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    DEBIAN_FRONTEND=noninteractive \
+    WORKER_SERVICE=diar \
+    WORKER_DIR=/data
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ffmpeg libsndfile1 git curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY common.py diar.py __init__.py /app/workers/
+RUN touch /app/workers/__init__.py
+
+# DiariZen 需要自己的 pipeline + 依赖（CPU 版 torch 即可，2-4 人场景已足够准）
+RUN pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu \
+    && pip install numpy scipy soundfile fastapi uvicorn python-multipart \
+    && pip install pyannote.audio
+
+ENV PYTHONPATH=/app
+EXPOSE 8000
+CMD ["uvicorn", "workers.diar:app", "--host", "0.0.0.0", "--port", "8000"]

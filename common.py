@@ -1,0 +1,237 @@
+"""远程 Worker 公共框架：统一契约 + 异步任务 + 鉴权 + 文件分发。
+
+所有 worker（人声分离 / 语音克隆 / 说话人识别）共用这一层，保证
+本地项目只需要实现一套客户端。
+
+契约
+----
+GET  /health                      → {ok, service, version, gpu, device}
+POST /v1/<kind>                   → {id}          （异步，立即返回）
+GET  /v1/jobs/{id}                → {status, progress, result, error}
+GET  /v1/files/{id}/{name}        → 文件本体
+POST /v1/jobs/{id}/cancel         → {ok}
+GET  /v1/models                   → 该 worker 支持的模型/选项
+
+鉴权：设置了 WORKER_TOKEN 时，除 /health 外都需要 Bearer Token。
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import threading
+import time
+import traceback
+import uuid
+from pathlib import Path
+from typing import Callable
+
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+
+SERVICE = os.environ.get("WORKER_SERVICE", "worker")
+VERSION = os.environ.get("WORKER_VERSION", "1.0")
+TOKEN = os.environ.get("WORKER_TOKEN", "").strip()
+WORK_ROOT = Path(os.environ.get("WORKER_DIR", "/data"))
+MAX_UPLOAD_MB = int(os.environ.get("WORKER_MAX_UPLOAD_MB", "512"))
+JOB_TTL = int(os.environ.get("WORKER_JOB_TTL_S", str(6 * 3600)))
+
+KINDS = ("separate", "tts", "diarize")
+
+_jobs: dict[str, dict] = {}
+_lock = threading.Lock()
+
+
+# ---------------------------------------------------------------- 工具
+def gpu_info() -> tuple[bool, str]:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return True, torch.cuda.get_device_name(0)
+        return False, "cpu"
+    except Exception:
+        return False, "cpu"
+
+
+def wav_duration(path: Path) -> float:
+    """用 ffprobe 读时长，避免额外依赖。"""
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=60,
+        )
+        return round(float((out.stdout or "0").strip() or 0), 3)
+    except Exception:
+        return 0.0
+
+
+def _auth(authorization: str | None) -> None:
+    if not TOKEN:
+        return
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="missing bearer token")
+    if authorization.split(" ", 1)[1].strip() != TOKEN:
+        raise HTTPException(status_code=403, detail="bad token")
+
+
+def _purge() -> None:
+    """清理过期任务目录，避免 Colab/Kaggle 磁盘被撑爆。"""
+    now = time.time()
+    for jid, job in list(_jobs.items()):
+        if job["status"] in ("done", "error", "cancelled") and now - job["finished"] > JOB_TTL:
+            with _lock:
+                _jobs.pop(jid, None)
+            shutil.rmtree(job["dir"], ignore_errors=True)
+
+
+# ---------------------------------------------------------------- 任务执行
+def _run_job(job: dict, handler: Callable, files: dict[str, Path], meta: dict) -> None:
+    job["status"] = "running"
+    job["started"] = time.time()
+
+    def progress(value: float, text: str = "") -> None:
+        job["progress"] = max(0.0, min(1.0, float(value)))
+        if text:
+            job["message"] = text
+
+    try:
+        result = handler(Path(job["dir"]), files, meta, progress) or {}
+        if job.get("cancel"):
+            job["status"] = "cancelled"
+        else:
+            job["status"] = "done"
+            job["progress"] = 1.0
+            job["result"] = result
+    except Exception as exc:  # 记录完整栈，方便远程排查
+        job["status"] = "error"
+        job["error"] = f"{type(exc).__name__}: {exc}"
+        job["traceback"] = traceback.format_exc()[-4000:]
+    finally:
+        job["finished"] = time.time()
+
+
+# ---------------------------------------------------------------- 应用工厂
+def create_app(handlers: dict[str, Callable], models: dict | None = None) -> FastAPI:
+    app = FastAPI(title=f"dubbing-worker:{SERVICE}", version=VERSION)
+    WORK_ROOT.mkdir(parents=True, exist_ok=True)
+
+    def _submit(kind: str, files: dict[str, Path], meta: dict) -> dict:
+        handler = handlers.get(kind)
+        if handler is None:
+            raise HTTPException(status_code=404, detail=f"service {SERVICE} 不支持 {kind}")
+        _purge()
+        jid = uuid.uuid4().hex[:12]
+        jdir = WORK_ROOT / "jobs" / jid
+        jdir.mkdir(parents=True, exist_ok=True)
+        # 把上传文件挪进任务目录
+        moved: dict[str, Path] = {}
+        for name, path in files.items():
+            dst = jdir / Path(path).name
+            try:
+                if Path(path) != dst:
+                    shutil.move(str(path), str(dst))
+            except Exception:
+                dst = Path(path)
+            moved[name] = dst
+        job = {"id": jid, "kind": kind, "status": "queued", "progress": 0.0,
+               "message": "", "result": None, "error": None, "dir": str(jdir),
+               "created": time.time(), "finished": 0.0, "cancel": False,
+               "meta": meta}
+        with _lock:
+            _jobs[jid] = job
+        threading.Thread(target=_run_job, args=(job, handler, moved, meta), daemon=True).start()
+        return {"id": jid}
+
+    async def _save(upload: UploadFile, dest: Path) -> Path:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        size = 0
+        with dest.open("wb") as fh:
+            while True:
+                chunk = await upload.read(1 << 20)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_UPLOAD_MB * 1024 * 1024:
+                    raise HTTPException(status_code=413, detail="file too large")
+                fh.write(chunk)
+        return dest
+
+    @app.get("/health")
+    def health() -> dict:
+        gpu, device = gpu_info()
+        with _lock:
+            active = sum(1 for j in _jobs.values() if j["status"] in ("queued", "running"))
+        return {"ok": True, "service": SERVICE, "version": VERSION,
+                "gpu": gpu, "device": device, "kinds": sorted(handlers),
+                "models": models or {}, "active_jobs": active}
+
+    @app.get("/v1/models")
+    def list_models() -> dict:
+        return {"service": SERVICE, "version": VERSION, "models": models or {}}
+
+    @app.post("/v1/separate")
+    async def separate(file: UploadFile = File(...), meta: str = Form("{}"),
+                       authorization: str | None = Header(default=None)) -> dict:
+        _auth(authorization)
+        tmp = WORK_ROOT / "upload" / f"{uuid.uuid4().hex}_{Path(file.filename or 'a.wav').name}"
+        path = await _save(file, tmp)
+        return _submit("separate", {"file": path}, json.loads(meta or "{}"))
+
+    @app.post("/v1/diarize")
+    async def diarize(file: UploadFile = File(...), meta: str = Form("{}"),
+                      authorization: str | None = Header(default=None)) -> dict:
+        _auth(authorization)
+        tmp = WORK_ROOT / "upload" / f"{uuid.uuid4().hex}_{Path(file.filename or 'a.wav').name}"
+        path = await _save(file, tmp)
+        return _submit("diarize", {"file": path}, json.loads(meta or "{}"))
+
+    @app.post("/v1/tts")
+    async def tts(payload: str = Form(...), authorization: str | None = Header(default=None),
+                  files: list[UploadFile] = File(default=[])) -> dict:
+        """payload: {lang, items:[{idx,text}], refs:{"S1":"ref_S1.wav"}}，files 里带参考音。"""
+        _auth(authorization)
+        meta = json.loads(payload or "{}")
+        saved: dict[str, Path] = {}
+        for up in files:
+            name = Path(up.filename or "ref").name
+            dest = WORK_ROOT / "upload" / f"{uuid.uuid4().hex}_{name}"
+            saved[name] = await _save(up, dest)
+        return _submit("tts", saved, meta)
+
+    @app.get("/v1/jobs/{jid}")
+    def job_status(jid: str, authorization: str | None = Header(default=None)) -> dict:
+        _auth(authorization)
+        job = _jobs.get(jid)
+        if not job:
+            raise HTTPException(status_code=404, detail="job not found")
+        return {"id": jid, "kind": job["kind"], "status": job["status"],
+                "progress": job["progress"], "message": job["message"],
+                "result": job["result"], "error": job["error"],
+                "traceback": job.get("traceback"),
+                "elapsed": round((job["finished"] or time.time()) - job["created"], 1)}
+
+    @app.post("/v1/jobs/{jid}/cancel")
+    def job_cancel(jid: str, authorization: str | None = Header(default=None)) -> dict:
+        _auth(authorization)
+        job = _jobs.get(jid)
+        if not job:
+            raise HTTPException(status_code=404, detail="job not found")
+        job["cancel"] = True
+        return {"ok": True}
+
+    @app.get("/v1/files/{jid}/{name}")
+    def job_file(jid: str, name: str, authorization: str | None = Header(default=None)):
+        _auth(authorization)
+        job = _jobs.get(jid)
+        if not job:
+            raise HTTPException(status_code=404, detail="job not found")
+        target = (Path(job["dir"]) / Path(name).name)
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="file not found")
+        return FileResponse(str(target), filename=target.name)
+
+    return app

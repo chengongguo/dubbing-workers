@@ -1,0 +1,24 @@
+# dub-sep：人声/伴奏分离（Demucs）——CPU 即可，适合 HF Spaces 免费档
+FROM python:3.11-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    DEBIAN_FRONTEND=noninteractive \
+    WORKER_SERVICE=sep \
+    WORKER_DIR=/data
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ffmpeg libsndfile1 git curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY common.py sep.py __init__.py /app/workers/
+RUN touch /app/workers/__init__.py
+
+# CPU 版 torch，体积比 CUDA 版小很多
+RUN pip install --index-url https://download.pytorch.org/whl/cpu torch torchaudio \
+    && pip install numpy soundfile scipy demucs fastapi uvicorn python-multipart
+
+ENV PYTHONPATH=/app
+EXPOSE 8000
+CMD ["uvicorn", "workers.sep:app", "--host", "0.0.0.0", "--port", "8000"]

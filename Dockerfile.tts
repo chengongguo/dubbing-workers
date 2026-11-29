@@ -1,0 +1,36 @@
+# dub-tts：IndexTTS2 声音克隆（需要 GPU）
+# index-tts 用 uv + pyproject 锁定 torch 2.8，pip 直接装会污染依赖，必须 uv sync
+FROM python:3.11-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    DEBIAN_FRONTEND=noninteractive \
+    WORKER_SERVICE=tts \
+    WORKER_DIR=/data \
+    TTS_WEIGHTS=/models/indextts \
+    TTS_FAMILY=2 \
+    UV_LINK_MODE=copy
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ffmpeg libsndfile1 git curl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install uv
+
+RUN git clone --depth 1 https://github.com/index-tts/index-tts.git /opt/index-tts
+WORKDIR /opt/index-tts
+RUN uv sync --no-dev --python /usr/local/bin/python3
+
+WORKDIR /app
+COPY common.py tts.py entrypoint_tts.sh /app/workers/
+RUN touch /app/workers/__init__.py && mv /app/workers/entrypoint_tts.sh /usr/local/bin/entrypoint.sh \
+    && chmod +x /usr/local/bin/entrypoint.sh
+
+ENV PATH="/opt/index-tts/.venv/bin:$PATH" \
+    PYTHONPATH=/app
+
+RUN pip install fastapi uvicorn python-multipart
+
+EXPOSE 8000
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+CMD ["uvicorn", "workers.tts:app", "--host", "0.0.0.0", "--port", "8000"]
