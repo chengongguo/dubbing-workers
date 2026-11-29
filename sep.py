@@ -5,6 +5,7 @@ POST /v1/separate   meta: {"model": "htdemucs", "device": "auto"}
 """
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -25,18 +26,43 @@ def _device(pref: str) -> str:
     return "cuda" if gpu else "cpu"
 
 
+_PROG_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*/\s*([0-9]+(?:\.[0-9]+)?)")
+_PCT_RE = re.compile(r"([0-9]+)%")
+
+
 def _run(cmd: list[str], progress, lo: float, hi: float) -> None:
+    """解析 demucs(tqdm) 进度。tqdm 用 \r 刷新，且没有 % 号，
+    所以按 \r 和 \n 双分隔切块，再匹配 "当前/总数" 或 "NN%"。
+    """
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, bufsize=1)
+                            bufsize=0)
     assert proc.stdout is not None
-    for line in proc.stdout:
-        line = line.rstrip()
-        if "%" in line:
-            try:
-                pct = float(line.split("%")[0].split()[-1]) / 100.0
-                progress(lo + (hi - lo) * max(0.0, min(1.0, pct), ), line[-60:])
-            except Exception:
-                pass
+    buf = b""
+    while True:
+        chunk = proc.stdout.read(4096)
+        if not chunk:
+            break
+        buf += chunk.replace(b"\r", b"\n")
+        lines = buf.split(b"\n")
+        buf = lines[-1][-200:]
+        for raw in lines[:-1]:
+            text = raw.decode("utf-8", "ignore").strip()
+            if not text:
+                continue
+            frac = None
+            m = _PROG_RE.search(text)
+            if m:
+                done, total = float(m.group(1)), float(m.group(2))
+                if total > 0:
+                    frac = done / total
+            if frac is None:
+                m2 = _PCT_RE.search(text)
+                if m2:
+                    frac = float(m2.group(1)) / 100.0
+            if frac is not None:
+                progress(lo + (hi - lo) * max(0.0, min(1.0, frac)), text[-60:])
+    if proc.wait() != 0:
+        raise RuntimeError(f"demucs 失败（退出码 {proc.returncode}）")
     if proc.wait() != 0:
         raise RuntimeError(f"demucs 失败（退出码 {proc.returncode}）")
 

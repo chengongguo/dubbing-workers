@@ -33,6 +33,20 @@ DEFAULT_CONTROL = os.environ.get("DUBBING_CONTROL_URL", "")
 
 
 # ---------------------------------------------------------------- 依赖安装
+def free_port(start: int) -> int:
+    """自动挑一个空闲端口，避免被本机其他服务占用导致假 404。"""
+    import socket
+    for port in range(start, start + 50):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError(f"{start}~{start+49} 没有空闲端口")
+
+
 def pip(*args: str) -> None:
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", *args], check=True)
 
@@ -144,7 +158,7 @@ def register(control: str, service: str, url: str, token: str, gpu: str) -> None
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--service", required=True, choices=["sep", "diar", "tts"])
+    ap.add_argument("--service", required=True, choices=["sep", "diar", "tts", "voxcpm"])
     ap.add_argument("--token", default=os.environ.get("WORKER_TOKEN", "changeme"))
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--control", default=DEFAULT_CONTROL,
@@ -157,7 +171,10 @@ def main() -> None:
     env = prepare(args.service)
     os.environ.update(env)
 
-    print(f"[3/5] 启动 worker :{args.port} …", flush=True)
+    port = free_port(args.port)
+    if port != args.port:
+        print(f"      端口 {args.port} 被占用，改用 {port}")
+    print(f"[3/5] 启动 worker :{port} …", flush=True)
     worker_env = dict(os.environ)
     worker_env.update({"WORKER_SERVICE": args.service, "WORKER_TOKEN": args.token,
                        "WORKER_DIR": "/tmp/worker-data", "PYTHONUNBUFFERED": "1"})
@@ -169,20 +186,34 @@ def main() -> None:
     print(f"     python: {pyexe}")
     proc = subprocess.Popen([pyexe, "-m", "uvicorn",
                              f"workers.{args.service}:app", "--host", "127.0.0.1",
-                             "--port", str(args.port)], env=worker_env)
-    time.sleep(8)
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{args.port}/health", timeout=20) as r:
-            health = json.loads(r.read().decode())
-        print("     health:", json.dumps(health, ensure_ascii=False)[:200])
-    except Exception as exc:
+                             "--port", str(port)], env=worker_env,
+                            stdout=open("/tmp/worker.log", "w"), stderr=subprocess.STDOUT)
+    health, last = None, None
+    for _ in range(24):  # 最多等 60 秒（首次 import torch 较慢）
+        time.sleep(2.5)
+        if proc.poll() is not None:
+            last = f"进程已退出（码 {proc.returncode}）"
+            break
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=8) as r:
+                health = json.loads(r.read().decode())
+            break
+        except Exception as exc:
+            last = str(exc)
+    if not health:
         proc.terminate()
-        raise RuntimeError(f"worker 启动失败：{exc}")
+        tail = ""
+        try:
+            tail = "".join(open("/tmp/worker.log").readlines()[-15:])
+        except Exception:
+            pass
+        raise RuntimeError(f"worker 启动失败：{last}\n--- worker 日志 ---\n{tail}")
+    print("     health:", json.dumps(health, ensure_ascii=False)[:200])
 
-    public, tunnel = start_cloudflared(args.port)
+    public, tunnel = start_cloudflared(port)
     print("\n" + "=" * 62)
     print(f"  服务      : {args.service}")
-    print(f"  本地地址  : http://127.0.0.1:{args.port}")
+    print(f"  本地地址  : http://127.0.0.1:{port}")
     print(f"  公网地址  : {public}")
     print(f"  访问令牌  : {args.token}")
     print("=" * 62 + "\n")

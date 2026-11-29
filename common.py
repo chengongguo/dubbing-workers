@@ -190,11 +190,11 @@ def create_app(handlers: dict[str, Callable], models: dict | None = None) -> Fas
         return _submit("diarize", {"file": path}, json.loads(meta or "{}"))
 
     @app.post("/v1/tts")
-    async def tts(payload: str = Form(...), authorization: str | None = Header(default=None),
+    async def tts(meta: str = Form(...), authorization: str | None = Header(default=None),
                   files: list[UploadFile] = File(default=[])) -> dict:
-        """payload: {lang, items:[{idx,text}], refs:{"S1":"ref_S1.wav"}}，files 里带参考音。"""
+        """meta: {lang, items:[{idx,text}], refs:{"S1":"ref_S1.wav"}}；files 字段带参考音。"""
         _auth(authorization)
-        meta = json.loads(payload or "{}")
+        payload = json.loads(meta or "{}")
         saved: dict[str, Path] = {}
         for up in files:
             name = Path(up.filename or "ref").name
