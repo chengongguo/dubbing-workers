@@ -32,6 +32,22 @@ _engine = None
 _engine_key = ""
 
 
+# IndexTTS2 声码器帧率（22050Hz / hop 256），用于把目标秒数换成 mel token 上限
+MEL_FPS = float(os.environ.get("TTS_MEL_FPS", "86.13"))
+
+
+def _max_mel_tokens(target_sec: float, headroom: float = 1.12,
+                    lo: int = 200, hi: int = 4000) -> int:
+    """受控时长：把目标秒数换算成 max_mel_tokens。
+
+    IndexTTS2 生成超过该 token 数会被强制截断，从源头压住"译文合成太长"。
+    headroom 留 12% 余量，避免约束过紧导致词尾被切、听感变差。
+    """
+    if target_sec <= 0:
+        return int(os.environ.get("TTS_MAX_MEL_TOKENS", "1500"))
+    return int(max(lo, min(hi, round(target_sec * MEL_FPS * headroom))))
+
+
 def _precision() -> str:
     if PRECISION != "auto":
         return PRECISION
