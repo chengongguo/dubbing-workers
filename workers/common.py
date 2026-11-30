@@ -12,12 +12,19 @@ GET  /v1/files/{id}/{name}        → 文件本体
 POST /v1/jobs/{id}/cancel         → {ok}
 GET  /v1/models                   → 该 worker 支持的模型/选项
 
+WS   /ws                          → 进度流 + 心跳（长连接，避免轮询/误判断联）
+
+调度模型：**单消费者 FIFO 队列**。无论上游同时发来多少任务，本进程内
+永远只有一个任务在跑，其余排队——GPU 显存有限的机器不会被并发请求打爆。
+
 鉴权：设置了 WORKER_TOKEN 时，除 /health 外都需要 Bearer Token。
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import queue
 import shutil
 import threading
 import time
@@ -26,7 +33,8 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import (FastAPI, File, Form, Header, HTTPException, UploadFile,
+                     WebSocket, WebSocketDisconnect)
 from fastapi.responses import FileResponse, JSONResponse
 
 SERVICE = os.environ.get("WORKER_SERVICE", "worker")
@@ -41,6 +49,14 @@ KINDS = ("separate", "tts", "diarize")
 _jobs: dict[str, dict] = {}
 _lock = threading.Lock()
 
+# 单消费者队列：串行执行，先来先做
+_job_queue: "queue.Queue[tuple]" = queue.Queue()
+_consumer_started = False
+
+# WebSocket 订阅者集合（广播进度用）
+_subs: set = set()
+_subs_lock = threading.Lock()
+
 
 # ---------------------------------------------------------------- 工具
 def gpu_info() -> tuple[bool, str]:
@@ -52,6 +68,39 @@ def gpu_info() -> tuple[bool, str]:
         return False, "cpu"
     except Exception:
         return False, "cpu"
+
+
+def trim_wav(path: Path, ratio: float = 0.06, min_thresh: float = 0.02,
+             margin_ms: float = 25.0) -> float:
+    """裁掉合成音频首尾低于响度阈值的静音，返回裁后时长。
+
+    TTS 输出常带 0.2~0.9 秒首尾静音，若直接按文件长度计时长会虚高 20~30%。
+    Worker 侧裁一次，调用方拿到的时长与文件就都是"真实发声"的。
+    """
+    try:
+        import numpy as np
+        import soundfile as sf
+
+        audio, sr = sf.read(str(path), dtype="float32", always_2d=False)
+        if getattr(audio, "ndim", 1) > 1:
+            audio = audio[:, 0]
+        if audio.size == 0:
+            return 0.0
+        peak = float(np.abs(audio).max())
+        if peak <= 1e-6:
+            return 0.0
+        thr = max(min_thresh, peak * ratio)
+        idx = np.where(np.abs(audio) > thr)[0]
+        if idx.size == 0:
+            return float(audio.size) / sr
+        margin = int(margin_ms / 1000.0 * sr)
+        start = max(0, int(idx[0]) - margin)
+        end = min(audio.size, int(idx[-1]) + margin + 1)
+        clipped = audio[start:end]
+        sf.write(str(path), clipped, sr, subtype="PCM_16")
+        return len(clipped) / sr
+    except Exception:
+        return wav_duration(path)
 
 
 def wav_duration(path: Path) -> float:
@@ -78,6 +127,24 @@ def _auth(authorization: str | None) -> None:
         raise HTTPException(status_code=403, detail="bad token")
 
 
+def _broadcast(payload: dict) -> None:
+    """把进度推给所有已连接的 WebSocket。"""
+    dead = []
+    with _subs_lock:
+        subs = list(_subs)
+    for ws in subs:
+        try:
+            import anyio
+
+            anyio.from_thread.run(ws.send_json, payload)
+        except Exception:
+            dead.append(ws)
+    if dead:
+        with _subs_lock:
+            for ws in dead:
+                _subs.discard(ws)
+
+
 def _purge() -> None:
     """清理过期任务目录，避免 Colab/Kaggle 磁盘被撑爆。"""
     now = time.time()
@@ -97,6 +164,8 @@ def _run_job(job: dict, handler: Callable, files: dict[str, Path], meta: dict) -
         job["progress"] = max(0.0, min(1.0, float(value)))
         if text:
             job["message"] = text
+        _broadcast({"type": "progress", "id": job["id"], "status": job["status"],
+                    "progress": job["progress"], "message": job["message"]})
 
     try:
         result = handler(Path(job["dir"]), files, meta, progress) or {}
@@ -112,9 +181,36 @@ def _run_job(job: dict, handler: Callable, files: dict[str, Path], meta: dict) -
         job["traceback"] = traceback.format_exc()[-4000:]
     finally:
         job["finished"] = time.time()
+        _broadcast({"type": "done", "id": job["id"], "status": job["status"],
+                    "progress": job["progress"], "result": job.get("result"),
+                    "error": job.get("error")})
 
 
 # ---------------------------------------------------------------- 应用工厂
+def _consume() -> None:
+    """单线程消费：保证同一时刻只跑一个任务（GPU 不被并发打爆）。"""
+    while True:
+        item = _job_queue.get()
+        if item is None:
+            continue
+        job, handler, files, meta = item
+        try:
+            _run_job(job, handler, files, meta)
+        except Exception:
+            pass
+        finally:
+            _job_queue.task_done()
+
+
+def _ensure_consumer() -> None:
+    global _consumer_started
+    with _lock:
+        if _consumer_started:
+            return
+        _consumer_started = True
+    threading.Thread(target=_consume, daemon=True, name="job-consumer").start()
+
+
 def create_app(handlers: dict[str, Callable], models: dict | None = None) -> FastAPI:
     app = FastAPI(title=f"dubbing-worker:{SERVICE}", version=VERSION)
     WORK_ROOT.mkdir(parents=True, exist_ok=True)
@@ -143,7 +239,10 @@ def create_app(handlers: dict[str, Callable], models: dict | None = None) -> Fas
                "meta": meta}
         with _lock:
             _jobs[jid] = job
-        threading.Thread(target=_run_job, args=(job, handler, moved, meta), daemon=True).start()
+        _ensure_consumer()
+        _job_queue.put((job, handler, moved, meta))
+        _broadcast({"type": "queued", "id": jid, "status": "queued",
+                    "position": _job_queue.qsize()})
         return {"id": jid}
 
     async def _save(upload: UploadFile, dest: Path) -> Path:
@@ -222,6 +321,34 @@ def create_app(handlers: dict[str, Callable], models: dict | None = None) -> Fas
             raise HTTPException(status_code=404, detail="job not found")
         job["cancel"] = True
         return {"ok": True}
+
+    @app.websocket("/ws")
+    async def ws_endpoint(ws: WebSocket) -> None:
+        """长连接：实时推送进度 + 心跳，调用方据此判断 worker 是否存活。"""
+        await ws.accept()
+        with _subs_lock:
+            _subs.add(ws)
+        try:
+            await ws.send_json({"type": "hello", "service": SERVICE, "version": VERSION,
+                                "queue": _job_queue.qsize(),
+                                "active": [j["id"] for j in _jobs.values()
+                                           if j["status"] == "running"][:3]})
+            while True:
+                # 收到任何客户端消息（含 ping）都回心跳；同时定期主动发心跳
+                try:
+                    msg = await asyncio.wait_for(ws.receive_text(), timeout=15)
+                    await ws.send_json({"type": "pong", "queue": _job_queue.qsize()})
+                except asyncio.TimeoutError:
+                    await ws.send_json({"type": "heartbeat", "queue": _job_queue.qsize(),
+                                        "running": any(j["status"] == "running"
+                                                       for j in _jobs.values())})
+                except WebSocketDisconnect:
+                    break
+        except Exception:
+            pass
+        finally:
+            with _subs_lock:
+                _subs.discard(ws)
 
     @app.get("/v1/files/{jid}/{name}")
     def job_file(jid: str, name: str, authorization: str | None = Header(default=None)):

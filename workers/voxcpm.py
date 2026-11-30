@@ -87,8 +87,10 @@ def handle(job_dir: Path, files: dict[str, Path], meta: dict, progress) -> dict:
             sf.write(str(out), wav, sr)
             if not out.exists() or out.stat().st_size == 0:
                 raise RuntimeError("输出为空")
+            # 先裁首尾静音，再上报真实发声时长
+            real_dur = common.trim_wav(out)
             clips.append({"idx": idx, "file": out.name,
-                          "duration": common.wav_duration(out),
+                          "duration": round(real_dur, 3),
                           "speaker": str(item.get("spk") or default_spk)})
         except Exception as exc:
             failed.append({"idx": idx, "error": f"{type(exc).__name__}: {exc}"[:240]})

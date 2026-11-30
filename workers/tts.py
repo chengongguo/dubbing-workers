@@ -115,17 +115,30 @@ def handle(job_dir: Path, files: dict[str, Path], meta: dict, progress) -> dict:
             failed.append({"idx": idx, "error": "empty text"})
             continue
         ref = ref_paths.get(str(item.get("spk") or ""), ref_paths[default_spk])
+        # 情绪参考音：用原片里这句话本身，保证语气与原句一致
+        emo_name = str(item.get("emo") or "")
+        emo_path = files.get(Path(emo_name).name) if emo_name else None
+        kw = {}
+        if emo_path and Path(emo_path).exists():
+            kw["emo_audio_prompt"] = str(emo_path)
+            kw["emo_alpha"] = float(item.get("emo_alpha") or 1.0)
+        # 受控时长：按原句目标时长算 mel token 上限，从生成阶段就压住长度
+        max_dur = float(item.get("max_dur") or 0) or 0.0
+        gen = dict(kw)
+        gen["max_mel_tokens"] = _max_mel_tokens(max_dur)
         try:
             if FAMILY.startswith("2.5") and lang:
                 engine.infer(spk_audio_prompt=str(ref), text=text, lang=lang,
-                             output_path=str(out))
+                             output_path=str(out), **gen)
             else:
                 engine.infer(spk_audio_prompt=str(ref), text=text,
-                             output_path=str(out))
+                             output_path=str(out), **gen)
             if not out.exists() or out.stat().st_size == 0:
                 raise RuntimeError("输出为空")
+            # 先裁首尾静音，再上报真实发声时长
+            real_dur = common.trim_wav(out)
             clips.append({"idx": idx, "file": out.name,
-                          "duration": common.wav_duration(out),
+                          "duration": round(real_dur, 3),
                           "speaker": str(item.get("spk") or default_spk)})
         except Exception as exc:
             failed.append({"idx": idx, "error": f"{type(exc).__name__}: {exc}"[:240]})
