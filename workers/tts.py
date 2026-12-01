@@ -36,12 +36,14 @@ _engine_key = ""
 MEL_FPS = float(os.environ.get("TTS_MEL_FPS", "86.13"))
 
 
-def _max_mel_tokens(target_sec: float, headroom: float = 1.12,
+def _max_mel_tokens(target_sec: float, headroom: float = 2.2,
                     lo: int = 200, hi: int = 4000) -> int:
-    """受控时长：把目标秒数换算成 max_mel_tokens。
+    """仅作"防失控"的宽松保险，**不是**时长控制手段。
 
-    IndexTTS2 生成超过该 token 数会被强制截断，从源头压住"译文合成太长"。
-    headroom 留 12% 余量，避免约束过紧导致词尾被切、听感变差。
+    max_mel_tokens 是硬截断上限，设紧了会把句子说一半就切掉。开源版 IndexTTS2
+    并未开放"目标 token 数"（论文里的 W_num 时长嵌入不在发布权重中），
+    所以时长对齐由服务端的「时间窗 + 伸缩 + 重写」完成。这里放 2.2 倍余量，
+    只防止模型陷入循环生成几十秒。
     """
     if target_sec <= 0:
         return int(os.environ.get("TTS_MAX_MEL_TOKENS", "1500"))
