@@ -139,21 +139,46 @@ def start_cloudflared(port: int) -> tuple[str, subprocess.Popen]:
 
 
 # ---------------------------------------------------------------- 注册
-def register(control: str, service: str, url: str, token: str, gpu: str) -> None:
+def register(control: str, service: str, url: str, token: str, gpu: str,
+             platform: str = "") -> str:
     if not control:
         print("[5/5] 未配置 CONTROL_URL，跳过自动注册；请手动把下面的地址填进面板")
-        return
+        return ""
     print(f"[5/5] 回填地址到 {control} …", flush=True)
     payload = json.dumps({"service": service, "url": url, "token": token,
-                          "gpu": gpu, "ts": int(time.time())}).encode()
+                          "gpu": gpu, "platform": platform,
+                          "ts": int(time.time())}).encode()
     req = urllib.request.Request(f"{control.rstrip('/')}/api/workers/register",
                                  data=payload,
                                  headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
-            print("     注册结果:", r.read().decode()[:200])
+            body = r.read().decode()
+            print("     注册结果:", body[:200])
+            try:
+                return json.loads(body).get("id", "")
+            except Exception:
+                return ""
     except Exception as exc:
         print(f"     注册失败（不影响本地使用）：{exc}")
+        return ""
+
+
+def heartbeat(control: str, wid: str, token: str, url: str) -> None:
+    """每 60 秒续约一次：节点侧 → 控制台的保活通道。"""
+    if not (control and wid):
+        return
+    payload = json.dumps({"id": wid, "token": token, "url": url}).encode()
+    while True:
+        try:
+            req = urllib.request.Request(f"{control.rstrip('/')}/api/workers/heartbeat",
+                                         data=payload,
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                r.read()
+        except Exception:
+            pass
+        time.sleep(60)
 
 
 def main() -> None:
@@ -162,7 +187,9 @@ def main() -> None:
     ap.add_argument("--token", default=os.environ.get("WORKER_TOKEN", "changeme"))
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--control", default=DEFAULT_CONTROL,
-                    help="你的服务器地址，如 https://video-dubbing-tool-media.pig520.cn")
+                    help="控制台地址，如 https://xxx.trycloudflare.com")
+    ap.add_argument("--platform", default=os.environ.get("ARIA_PLATFORM", ""),
+                    help="节点来源：colab / modelscope / kaggle / local")
     ap.add_argument("--skip-install", action="store_true")
     args = ap.parse_args()
 
@@ -218,7 +245,11 @@ def main() -> None:
     print(f"  访问令牌  : {args.token}")
     print("=" * 62 + "\n")
 
-    register(args.control, args.service, public, args.token, health.get("device", "cpu"))
+    wid = register(args.control, args.service, public, args.token,
+                   health.get("device", "cpu"), args.platform)
+    if wid:
+        threading.Thread(target=heartbeat, args=(args.control, wid, args.token, public),
+                         daemon=True).start()
 
     print("Worker 运行中，保持此单元格运行。中断(Ctrl-C)即关闭服务。")
     try:
