@@ -19,7 +19,7 @@ permissions:
 
 concurrency:
   group: aria-worker-${{ inputs.service }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   worker:
@@ -30,6 +30,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('bootstrap.py') }}
+          restore-keys: ${{ runner.os }}-pip-
       - name: 启动节点
         env:
           WORKER_TOKEN: ${{ secrets.ARIA_WORKER_TOKEN }}
