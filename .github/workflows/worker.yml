@@ -32,6 +32,12 @@ jobs:
           python-version: "3.11"
       - name: 安装系统依赖
         run: sudo apt-get update && sudo apt-get install -y ffmpeg libsndfile1
+      - name: 安装 cloudflared
+        run: |
+          curl -fsSL --retry 3 --retry-delay 2 -o /tmp/cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x /tmp/cloudflared
+          /tmp/cloudflared --version
       - uses: actions/cache@v4
         with:
           path: ~/.cache/pip
